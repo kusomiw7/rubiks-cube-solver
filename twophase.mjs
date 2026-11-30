@@ -205,6 +205,11 @@ const NEXT2 = Array.from({ length: 7 }, (_, last) => Int8Array.from(MOVES2.filte
 
 const T = {};
 
+/** Diagnostic counters only (never used by any decision): raw node-visit counts
+ *  by type, for weight calibration. Reset with resetStats(). */
+export const STATS = { p1Base: 0, p1C1: 0, p2: 0 };
+export function resetStats() { STATS.p1Base = 0; STATS.p1C1 = 0; STATS.p2 = 0; }
+
 function moveTable(corners, coord, size) {
   const table = new Int32Array(size * 18);
   const cube = new Cube();
@@ -251,6 +256,12 @@ export function initTables() {
   T.URtoDF = moveTable(false, 'URtoDF', N_URtoDF);
   T.URtoUL = moveTable(false, 'URtoUL', N_URtoUL);
   T.UBtoDF = moveTable(false, 'UBtoDF', N_UBtoDF);
+  // C4: precomputed slice move table. phase 1 needs only the slice-position
+  // combination (FRtoBR / 24), not the order of the four slice edge pieces, so
+  // one small lookup replaces a big-table read + division per move.
+  // sliceMove[slice * 18 + m] === (T.FRtoBR[slice * 24 * 18 + m] / 24) | 0.
+  T.sliceMove = new Uint16Array(N_SLICE1 * 18);
+  for (let s = 0; s < N_SLICE1; s++) for (let m = 0; m < 18; m++) T.sliceMove[s * 18 + m] = (T.FRtoBR[s * 24 * 18 + m] / 24) | 0;
   T.merge = new Int32Array(336 * 336);
   const a = new Cube();
   const b = new Cube();
@@ -275,12 +286,12 @@ export function initTables() {
   T.sliceTwist = pruningTable(N_SLICE1 * N_TWIST, all, (i, m) => {
     const slice = i % N_SLICE1;
     const twist = (i / N_SLICE1) | 0;
-    return T.twist[twist * 18 + m] * N_SLICE1 + ((T.FRtoBR[slice * 24 * 18 + m] / 24) | 0);
+    return T.twist[twist * 18 + m] * N_SLICE1 + T.sliceMove[slice * 18 + m];
   });
   T.sliceFlip = pruningTable(N_SLICE1 * N_FLIP, all, (i, m) => {
     const slice = i % N_SLICE1;
     const flip = (i / N_SLICE1) | 0;
-    return T.flip[flip * 18 + m] * N_SLICE1 + ((T.FRtoBR[slice * 24 * 18 + m] / 24) | 0);
+    return T.flip[flip * 18 + m] * N_SLICE1 + T.sliceMove[slice * 18 + m];
   });
   // C1: Kociemba's third phase-1 pruning table, missing from cubejs. Index is twist * N_FLIP + flip; each move
   // updates twist and flip independently through their own move tables.
@@ -304,13 +315,26 @@ export function initTables() {
   T.ready = true;
 }
 
-// ---------------------------------------------------------------- the search
+// C3: weighted node accounting. A "node" is not a unit of time: a phase-1 node
+// that consults the 4.5 MB twistFlip table costs ~1.5-2x a plain phase-1 node
+// (host micro-benchmark: base 0.062-0.067 us/node, C1 0.101-0.155 us/node,
+// ratio 1.5-2.2, mean ~1.7; the suggested 180 sits just above the mean, on
+// the safe side). Phase-2 nodes cost about the same as plain phase-1 nodes
+// (both are table lookups + recursion) and are only ~0.35% of all visits, so
+// their weight is immaterial. All budgets in this file are in weighted units;
+// a plain phase-1 node costs 100, a C1 phase-1 node 180, a phase-2 node 100.
+// W_C2 (200) is the reserved weight for the round-3 polish slot.
+export const W_BASE = 100;
+export const W_C1 = 180;
+export const W_P2 = 100;
+export const W_C2 = 200;
 
 /**
  * The shortest solution of `cube` the search finds: phase 1 by iterative deepening to the subgroup <U, D, R2, F2, L2,
  * B2>, then for each phase-1 solution phase 2 inside the moves left. With `first` it stops at its first solution (as
  * cubejs's solve does); otherwise it goes on for shorter ones until `nodes` are spent. {moves, nodes}; moves null when
- * none fits maxLength.
+ * none fits maxLength. `nodes` is a WEIGHTED budget (C3): a plain phase-1 node costs W_BASE, a twistFlip phase-1 node
+ * W_C1, a phase-2 node W_P2; the returned `nodes` is the weighted amount spent (capped at the budget).
  */
 export function solve(cube, { maxLength = 22, nodes = Infinity, first = false, twistFlip = true } = {}) {
   initTables();
@@ -339,7 +363,9 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false, t
     Math.max(T.sliceURtoDFParity[(N_SLICE2 * urtodf + frtobr) * 2 + parity], T.sliceURFtoDLFParity[(N_SLICE2 * urftodlf + frtobr) * 2 + parity]);
 
   function phase2(depth, togo, urtodf, urftodlf, frtobr, parity, last) {
-    if (++spent > nodes) {
+    STATS.p2++;
+    spent += W_P2;
+    if (spent > nodes) {
       stop = true;
       return false;
     }
@@ -383,8 +409,16 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false, t
     }
   }
 
+  // C5: prune phase-1 branches that cannot improve the incumbent: a phase-1
+  // path of target depth d1 = depth + togo can at best finish with a phase-2
+  // length of 0, so when d1 >= bestLen no descendant can beat best. Placed
+  // before the node count so pruned calls do not consume budget.
   function phase1(depth, togo, flip, twist, slice, last) {
-    if (++spent > nodes) {
+    if (depth + togo >= bestLen) return;
+    if (twistFlip) STATS.p1C1++;
+    else STATS.p1Base++;
+    spent += twistFlip ? W_C1 : W_BASE;
+    if (spent > nodes) {
       stop = true;
       return;
     }
@@ -397,11 +431,15 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false, t
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       path[depth] = m;
-      phase1(depth + 1, togo - 1, T.flip[flip * 18 + m], T.twist[twist * 18 + m], (T.FRtoBR[slice * 24 * 18 + m] / 24) | 0, (m / 3) | 0);
+      phase1(depth + 1, togo - 1, T.flip[flip * 18 + m], T.twist[twist * 18 + m], T.sliceMove[slice * 18 + m], (m / 3) | 0);
       if (stop) return;
     }
   }
 
-  for (let d1 = 0; d1 < bestLen && !stop; d1++) phase1(0, d1, flip0, twist0, slice0, 6);
+  // C5: start the outer iterative deepening at the phase-1 lower bound instead
+  // of 0: depths below dist1 cannot reach the subgroup (dist1 is admissible),
+  // so those iterations only ever returned at the root check.
+  const d1min = dist1(flip0, twist0, slice0);
+  for (let d1 = d1min; d1 < bestLen && !stop; d1++) phase1(0, d1, flip0, twist0, slice0, 6);
   return { moves: best, nodes: Math.min(spent, nodes) };
 }
