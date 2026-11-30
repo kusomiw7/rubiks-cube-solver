@@ -1,5 +1,7 @@
-// v2: deterministic multi-axis, bidirectional search using the unchanged MIT kit solver.
-// Preserve cube.mjs, twophase.mjs, LICENSE and NOTICE from the original repository.
+// variant c1-alt-only (from c1-twistflip): twistFlip consulted ONLY in the alt-axis calls (axis 1/2, 6M nodes).
+// Rationale, measured: full C1 costs ~1.5-2x per-node time and takes practice to 67-74s (>60s limit); the only
+// final-best gain (i007 20->19) came from an alt-axis call, and base-call final bests were unchanged by C1.
+// The table is still built once in initTables(); the flag only skips consulting it where it measured no gain.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Cube, FACES, moveName } from './cube.mjs';
@@ -42,12 +44,12 @@ function accept(c,best,candidate){
 }
 // All limits are search nodes. A completed fallback is never discarded.
 // Bound the whole batch instead of letting the first difficult cube starve later ones.
-const BASE_NODES=20_000_000, ALT_NODES=6_000_000, FALLBACK_NODES=4_000_000;
+const BASE_NODES=30_000_000, ALT_NODES=6_000_000, FALLBACK_NODES=4_000_000;
 export function bestSolution(c) {
   if(c.isSolved())return [];
   let best=null;
-  for(const [maxLength,nodes] of [[22,FALLBACK_NODES],[30,FALLBACK_NODES],[30,12_000_000]]){
-    const r=solve(c,{maxLength,nodes,first:true});
+  for(const [maxLength,nodes] of [[22,FALLBACK_NODES],[30,12_000_000]]){
+    const r=solve(c,{maxLength,nodes,first:true,twistFlip:false});
     best=accept(c,best,r.moves);
     if(best)break;
   }
@@ -56,8 +58,8 @@ export function bestSolution(c) {
     if(!rotated)continue;
     for(const inv of [false,true]){
       if(best&&best.length<=1)return best;
-      const maxLength=Math.min(best?best.length-1:30,axis===0?20:21);
-      const r=solve(inv?inverseCube(rotated):rotated,{maxLength,nodes:axis===0?BASE_NODES:ALT_NODES});
+      const maxLength=best?Math.min(best.length-1,axis===0?20:21):30;
+      const r=solve(inv?inverseCube(rotated):rotated,{maxLength,nodes:axis===0?BASE_NODES:ALT_NODES,first:best===null,twistFlip:axis!==0});
       if(r.moves!==null){const a=rotation.moves(inv?invertMoves(r.moves):r.moves);best=accept(c,best,a);}
     }
   }

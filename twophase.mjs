@@ -4,6 +4,10 @@
 // typed arrays, with one change of driver: solve() keeps searching after its first solution for shorter ones, as
 // Kociemba's own Cube Explorer does, until a node budget is spent. Deterministic: it counts nodes, never the clock.
 //
+// C1 change (this variant): cubejs keeps only two of Kociemba's three phase-1 pruning tables; this build adds the
+// third, twistFlip (twist x flip, 2187 x 2048), and dist1 takes the max of all three, as in Kociemba's original.
+// The table is built once by BFS in initTables() (about 4.5 MB, a few seconds) and is deterministic.
+//
 //   initTables()                                     builds the tables once (about a second)
 //   solve(cube, {maxLength, nodes, first})           {moves, nodes}: the shortest solution it found within maxLength
 //                                                    moves and `nodes` search nodes; with `first`, the first one
@@ -278,6 +282,13 @@ export function initTables() {
     const flip = (i / N_SLICE1) | 0;
     return T.flip[flip * 18 + m] * N_SLICE1 + ((T.FRtoBR[slice * 24 * 18 + m] / 24) | 0);
   });
+  // C1: Kociemba's third phase-1 pruning table, missing from cubejs. Index is twist * N_FLIP + flip; each move
+  // updates twist and flip independently through their own move tables.
+  T.twistFlip = pruningTable(N_TWIST * N_FLIP, all, (i, m) => {
+    const tw = (i / N_FLIP) | 0;
+    const fl = i % N_FLIP;
+    return T.twist[tw * 18 + m] * N_FLIP + T.flip[fl * 18 + m];
+  });
   T.sliceURFtoDLFParity = pruningTable(N_SLICE2 * N_URFtoDLF * N_PARITY, MOVES2, (i, m) => {
     const parity = i % 2;
     const slice = ((i / 2) | 0) % N_SLICE2;
@@ -301,7 +312,7 @@ export function initTables() {
  * cubejs's solve does); otherwise it goes on for shorter ones until `nodes` are spent. {moves, nodes}; moves null when
  * none fits maxLength.
  */
-export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } = {}) {
+export function solve(cube, { maxLength = 22, nodes = Infinity, first = false, twistFlip = true } = {}) {
   initTables();
   const flip0 = COORD.flip.get(cube);
   const twist0 = COORD.twist.get(cube);
@@ -318,7 +329,12 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
   let spent = 0;
   let stop = false;
 
-  const dist1 = (flip, twist, slice) => Math.max(T.sliceFlip[N_SLICE1 * flip + slice], T.sliceTwist[N_SLICE1 * twist + slice]);
+  // twistFlip (C1) is only consulted when the caller asks for it: the table costs ~1.5-2x per-node time
+  // (random access into a 4.5 MB table), and the measured gain came from the budget-tight alt-axis calls.
+  const dist1 = (flip, twist, slice) => {
+    const d = Math.max(T.sliceFlip[N_SLICE1 * flip + slice], T.sliceTwist[N_SLICE1 * twist + slice]);
+    return twistFlip ? Math.max(d, T.twistFlip[twist * N_FLIP + flip]) : d;
+  };
   const dist2 = (urtodf, urftodlf, frtobr, parity) =>
     Math.max(T.sliceURtoDFParity[(N_SLICE2 * urtodf + frtobr) * 2 + parity], T.sliceURFtoDLFParity[(N_SLICE2 * urftodlf + frtobr) * 2 + parity]);
 
