@@ -1,100 +1,77 @@
-// rubiks-cube-solver-01 v1: a Kociemba two-phase solver that beats the house
-// baseline (first solution of at most 22 moves) by searching longer, in both
-// directions, on fixed node budgets.
-//
-// How it works, per cube:
-//   1. Fallback: the baseline's own first solution of at most 22 moves, so
-//      every cube always has a valid answer.
-//   2. Forward: the same two-phase search for a solution of at most 20 moves,
-//      20M search nodes.
-//   3. Inverse: solve the inverse cube with the same budget; inverting that
-//      solution solves the original. The inverse cube's search tree is a
-//      different tree, and on the practice set it finds shorter solutions
-//      the forward search misses (e.g. 18 where forward finds 20).
-//   4. Rescue: if a cube is still over 20 moves after both directions, one
-//      fresh forward run of 50M nodes, at most 3 rescues per set.
-// The best (shortest) solution found is kept. Everything is budgeted in
-// search nodes, never wall-clock time, so two runs write identical bytes
-// (the harness executes each entry twice and requires identical output).
-// Expected wall time on the practice set is about 25 s of the 60 s budget.
-//
-// The two-phase search itself (twophase.mjs, cube.mjs) is the kit's
-// MIT-licensed baseline, Herbert Kociemba's algorithm as cubejs 1.3.2
-// implements it; see LICENSE and NOTICE. This file only drives it.
+// v2: deterministic multi-axis, bidirectional search using the unchanged MIT kit solver.
+// Preserve cube.mjs, twophase.mjs, LICENSE and NOTICE from the original repository.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { Cube, moveName } from './cube.mjs';
+import { Cube, FACES, moveName } from './cube.mjs';
 import { initTables, solve } from './twophase.mjs';
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-
-/** Search nodes per direction (forward and inverse). */
-const NODES_EACH = 20000000;
-/** Search nodes for a rescue run on a cube no direction could improve. */
-const NODES_RESCUE = 50000000;
-/** Rescue runs per set, bounding the wall time. */
-const MAX_RESCUES = 3;
-
-/** The inverse of a cube: inverse permutation, negated corner twists. */
+const FACE_NORMAL = [[0,1,0],[1,0,0],[0,0,1],[0,-1,0],[-1,0,0],[0,0,-1]];
+const key = (p,n) => `${p.join(',')}/${n.join(',')}`;
+const stickers = Array.from({length:54}, (_, i) => {
+  const f=(i/9)|0, r=((i%9)/3)|0, c=i%3;
+  const p = [[c-1,1,r-1],[1,1-r,1-c],[c-1,1-r,1],
+             [c-1,-1,1-r],[-1,1-r,c-1],[1-c,1-r,-1]][f];
+  return {p,n:FACE_NORMAL[f]};
+});
+const index = new Map(stickers.map(({p,n},i)=>[key(p,n),i]));
+function makeRotation(rot) {
+  const colors=FACE_NORMAL.map(n=>FACE_NORMAL.findIndex(v=>v.join(',')===rot(n).join(',')));
+  const unmap=Array.from({length:6},(_,i)=>colors.indexOf(i));
+  const perm=stickers.map(({p,n})=>index.get(key(rot(p),rot(n))));
+  return {
+    cube(c) { const s=c.toFacelets(), out=new Array(54);
+      for(let i=0;i<54;i++)out[perm[i]]=FACES[colors[FACES.indexOf(s[i])]];
+      return Cube.fromFacelets(out.join(''));
+    },
+    moves(a) { return a.map(m=>unmap[(m/3)|0]*3+m%3); },
+  };
+}
+// Three different choices of phase-2 axis (proper rotations, never reflections).
+const ROTATIONS=[makeRotation(([x,y,z])=>[x,y,z]),makeRotation(([x,y,z])=>[y,z,x]),makeRotation(([x,y,z])=>[z,x,y])];
 function inverseCube(c) {
-  const inv = new Cube();
-  for (let i = 0; i < 8; i++) {
-    inv.cp[c.cp[i]] = i;
-    inv.co[c.cp[i]] = (3 - c.co[i]) % 3;
-  }
-  for (let i = 0; i < 12; i++) {
-    inv.ep[c.ep[i]] = i;
-    inv.eo[c.ep[i]] = c.eo[i];
-  }
+  const inv=new Cube();
+  for(let i=0;i<8;i++){inv.cp[c.cp[i]]=i;inv.co[c.cp[i]]=(3-c.co[i])%3;}
+  for(let i=0;i<12;i++){inv.ep[c.ep[i]]=i;inv.eo[c.ep[i]]=c.eo[i];}
   return inv;
 }
-
-/** The inverse of a move list: reversed, each move inverted. */
-function invertMoves(moves) {
-  return moves
-    .slice()
-    .reverse()
-    .map((m) => {
-      const f = (m / 3) | 0;
-      const p = m % 3;
-      return f * 3 + (p === 0 ? 2 : p === 2 ? 0 : 1);
-    });
+function invertMoves(a){return a.slice().reverse().map(m=>((m/3)|0)*3+2-m%3);}
+function accept(c,best,candidate){
+  return candidate!==null && (!best || candidate.length<best.length) && c.clone().apply(candidate).isSolved() ? candidate:best;
 }
-
-/** The shortest solution the budgeted searches find, or null. */
-function bestSolution(cube) {
-  let best = null;
-  const fb = solve(cube, { maxLength: 22, first: true });
-  if (fb.moves) best = fb.moves;
-  const fwd = solve(cube, { maxLength: 20, nodes: NODES_EACH });
-  if (fwd.moves && (!best || fwd.moves.length < best.length)) best = fwd.moves;
-  const rev = solve(inverseCube(cube), { maxLength: 20, nodes: NODES_EACH });
-  if (rev.moves) {
-    const back = invertMoves(rev.moves);
-    if ((!best || back.length < best.length) && cube.clone().apply(back).isSolved()) best = back;
+// All limits are search nodes. A completed fallback is never discarded.
+// Bound the whole batch instead of letting the first difficult cube starve later ones.
+const BASE_NODES=20_000_000, ALT_NODES=6_000_000, FALLBACK_NODES=4_000_000;
+export function bestSolution(c) {
+  if(c.isSolved())return [];
+  let best=null;
+  for(const [maxLength,nodes] of [[22,FALLBACK_NODES],[30,FALLBACK_NODES],[30,12_000_000]]){
+    const r=solve(c,{maxLength,nodes,first:true});
+    best=accept(c,best,r.moves);
+    if(best)break;
+  }
+  for(let axis=0;axis<3;axis++){
+    const rotation=ROTATIONS[axis], rotated=axis===0?c:rotation.cube(c);
+    if(!rotated)continue;
+    for(const inv of [false,true]){
+      if(best&&best.length<=1)return best;
+      const maxLength=Math.min(best?best.length-1:30,axis===0?20:21);
+      const r=solve(inv?inverseCube(rotated):rotated,{maxLength,nodes:axis===0?BASE_NODES:ALT_NODES});
+      if(r.moves!==null){const a=rotation.moves(inv?invertMoves(r.moves):r.moves);best=accept(c,best,a);}
+    }
   }
   return best;
 }
-
-initTables();
-let rescues = 0;
-for (const id of readdirSync(I).sort()) {
-  let best = null;
-  try {
-    const cube = Cube.fromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
-    if (cube !== null) {
-      best = bestSolution(cube);
-      if (best !== null && best.length > 20 && rescues < MAX_RESCUES) {
-        rescues++;
-        const r2 = solve(cube, { maxLength: 20, nodes: NODES_RESCUE });
-        if (r2.moves && r2.moves.length < best.length) best = r2.moves;
-      }
-    }
-  } catch {
-    // A cube that fails to parse or solve still gets a (blank) answer file:
-    // one bad instance must never take down the whole set.
+export function run(){
+  initTables();
+  for(const id of readdirSync(I).sort()){
+    let best=null;
+    try{const c=Cube.fromFacelets(readFileSync(join(I,id,'cube.txt'),'utf8').trim());if(c)best=bestSolution(c);}catch(e){/* preserve output contract for malformed input */}
+    mkdirSync(join(O,id),{recursive:true});
+    writeFileSync(join(O,id,'solution.txt'),best?best.map(moveName).join(' ')+'\n':'\n');
   }
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), best ? best.map(moveName).join(' ') + '\n' : '\n');
 }
+// Exported for local tests; direct execution remains node main.ts.
+import { pathToFileURL } from 'node:url';
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)run();
